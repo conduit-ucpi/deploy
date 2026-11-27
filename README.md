@@ -83,7 +83,7 @@ It is idempotent. Re-run it after changing a `.conf`, or with a new public key t
 
 `install.sh` does **not** touch `gituser`. Once every service in a lane deploys through this:
 
-1. Remove the CI key from `~gituser/.ssh/authorized_keys`, take `gituser` out of the `docker` group, and remove its broad sudo rights.
+1. Remove the old CI key's line from `~gituser/.ssh/authorized_keys`, and only that line. `gituser` is the admins' own account and keeps its access; what ends is CI logging in as it. Compare fingerprints (`ssh-keygen -lf`) first, so you don't remove your own key.
 2. Delete `~gituser/.docker/config.json`. The old workflows logged in to ghcr on the box and left a token there.
 3. Delete `/tmp/docker_run.sh` and `/tmp/deploy_commands.sh`. They contain the chainservice, fanOutChainService and sanctionservice secrets.
 4. Delete the `SSH_PRIVATE_KEY` secret from each repo, and rotate every secret that was ever in those files or in `ps`.
