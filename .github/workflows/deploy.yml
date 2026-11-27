@@ -48,7 +48,7 @@ on:
         required: true
         type: string
       image:
-        description: Image to deploy, ghcr.io/conduit-ucpi/<repo>:<commit sha>
+        description: Image to deploy, ghcr.io/conduit-ucpi/<repo>:[<env>-]<commit sha>
         required: true
         type: string
       env-vars:
@@ -102,9 +102,11 @@ jobs:
           [ -n "$DEPLOY_SSH_KEY" ]  || missing="$missing secrets.DEPLOY_SSH_KEY"
           [ -z "$missing" ] || fail "environment '$ENVIRONMENT' is missing:$missing"
 
-          [[ $IMAGE =~ ^ghcr\.io/conduit-ucpi/[a-z0-9._-]+:([0-9a-f]{7,40})$ ]] \
-            || fail "image must be ghcr.io/conduit-ucpi/<repo>:<commit sha>, got '$IMAGE'"
-          SHA=${BASH_REMATCH[1]}
+          # <commit sha>, or <environment>-<commit sha> for images built per environment (webapp).
+          # The box checks the prefix against its .conf: each lane runs only its own builds.
+          [[ $IMAGE =~ ^ghcr\.io/conduit-ucpi/[a-z0-9._-]+:([a-z0-9]+-)?([0-9a-f]{7,40})$ ]] \
+            || fail "image must be ghcr.io/conduit-ucpi/<repo>:[<env>-]<commit sha>, got '$IMAGE'"
+          TAG=${IMAGE##*:}
 
           # --- The container's env file, built in memory -------------------------------------
           # Values are read out of the JSON contexts by jq from the environment (env.X), so no
@@ -174,19 +176,19 @@ jobs:
             *) fail "unsupported box architecture" ;;
           esac
 
-          set +e; box has-image "$SERVICE" "$SHA" </dev/null; HAS=$?; set -e
+          set +e; box has-image "$SERVICE" "$TAG" </dev/null; HAS=$?; set -e
           case $HAS in
             0) echo "Box already has $IMAGE; skipping transfer." ;;
             1)
               printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
               retry 5 docker pull -q --platform "$PLATFORM" "$IMAGE"
-              ship() { docker save --platform "$PLATFORM" "$IMAGE" | gzip -1 | box load "$SERVICE" "$SHA"; }
+              ship() { docker save --platform "$PLATFORM" "$IMAGE" | gzip -1 | box load "$SERVICE" "$TAG"; }
               retry 3 ship
               ;;
-            *) fail "box refused has-image for $SERVICE (exit $HAS); is $SERVICE.conf installed for this lane?" ;;
+            *) fail "the box refused $SERVICE $TAG (exit $HAS): its reason is on the line above" ;;
           esac
 
           # --- Start it ------------------------------------------------------------------------
           # The box stops the old container but keeps it, starts the new one from the env file
           # on stdin, waits for it to be healthy, and puts the old one back if it is not.
-          if [ -n "$ENV_FILE" ]; then printf '%s\n' "$ENV_FILE"; fi | box deploy "$SERVICE" "$SHA"
+          if [ -n "$ENV_FILE" ]; then printf '%s\n' "$ENV_FILE"; fi | box deploy "$SERVICE" "$TAG"

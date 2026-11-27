@@ -103,6 +103,8 @@ Every request is logged to syslog with tag `stabledrop-deploy`, including the cl
    NETWORK=webnet
    MEMORY=512m
    # optional:
+   # TAG_PREFIX=test-              # images built per environment (webapp): only test-<sha> runs here
+   # KEEP_IMAGES=3                 # newest images of IMAGE_REPO kept on the box; older ones are removed
    # HEALTH_TIMEOUT=240            # seconds to become healthy (or, with no HEALTHCHECK, stay up 20s)
    # RUN_ARGS=(-p 80:80 -v caddy_data:/data)
    ```

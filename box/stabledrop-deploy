@@ -6,9 +6,11 @@
 # to a shell. It is split into words and matched against four verbs:
 #
 #   arch                        print the box's architecture (amd64 | arm64)
-#   has-image <service> <sha>   exit 0 if that service's image for <sha> is here, 1 if not
-#   load      <service> <sha>   stdin: `docker save | gzip` of exactly that image
-#   deploy    <service> <sha>   stdin: the container's env file (NAME=value lines)
+#   has-image <service> <tag>   exit 0 if that service's image <tag> is here, 1 if not
+#   load      <service> <tag>   stdin: `docker save | gzip` of exactly that image
+#   deploy    <service> <tag>   stdin: the container's env file (NAME=value lines)
+#
+# <tag> is the commit sha, or the conf's TAG_PREFIX followed by it (webapp: cherry-<sha>).
 #
 # What a service may be is decided HERE, not by the caller: each one is a
 # root-owned file in /etc/stabledrop-deploy/<lane>/<service>.conf naming its
@@ -52,13 +54,14 @@ set +f
 VERB=${ARGS[0]:-}
 log "request from ${SSH_CLIENT%% *}: ${ARGS[*]:-<none>}"
 
-# Sets SERVICE, SHA, IMAGE and the service's conf variables.
+# Sets SERVICE, TAG, SHA, IMAGE and the service's conf variables.
 load_service() {
-  [ "${#ARGS[@]}" -eq 3 ] || die "usage: $VERB <service> <sha>"
+  [ "${#ARGS[@]}" -eq 3 ] || die "usage: $VERB <service> <tag>"
   SERVICE=${ARGS[1]}
-  SHA=${ARGS[2]}
+  TAG=${ARGS[2]}
   [[ $SERVICE =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "bad service name"
-  [[ $SHA =~ ^[0-9a-f]{7,40}$ ]] || die "bad sha"
+  [[ $TAG =~ ^([a-z0-9]+-)?([0-9a-f]{7,40})$ ]] || die "bad tag"
+  SHA=${BASH_REMATCH[2]}
 
   local conf=$CONF_DIR/$SERVICE.conf
   [ -f "$conf" ] || die "no service $SERVICE in lane $LANE"
@@ -66,12 +69,32 @@ load_service() {
   [ "$(stat -c '%u' "$conf")" = 0 ] || die "$conf is not owned by root"
   [ $(( 0$(stat -c '%a' "$conf") & 022 )) -eq 0 ] || die "$conf is group/world writable"
 
-  IMAGE_REPO='' NETWORK='' MEMORY='' HEALTH_TIMEOUT=240 RUN_ARGS=()
+  IMAGE_REPO='' TAG_PREFIX='' NETWORK='' MEMORY='' HEALTH_TIMEOUT=240 KEEP_IMAGES=3 RUN_ARGS=()
   # shellcheck disable=SC1090
   . "$conf"
   [ -n "$IMAGE_REPO" ] && [ -n "$NETWORK" ] && [ -n "$MEMORY" ] \
     || die "$conf must set IMAGE_REPO, NETWORK and MEMORY"
-  IMAGE=$IMAGE_REPO:$SHA
+  [[ $TAG_PREFIX =~ ^([a-z0-9]+-)?$ ]] || die "$conf: TAG_PREFIX must be empty or like 'test-'"
+  [[ $KEEP_IMAGES =~ ^[1-9][0-9]?$ ]] || die "$conf: KEEP_IMAGES must be 1-99"
+  # TAG_PREFIX is for images built per environment (webapp: test-<sha>, cherry-<sha>). The tag
+  # must carry exactly this lane's prefix, so a key for one lane cannot start another
+  # environment's build, and a caller sending the wrong build is told so rather than the box
+  # quietly running a different image of the same commit.
+  [ "$TAG" = "$TAG_PREFIX$SHA" ] || die "$SERVICE runs only ${TAG_PREFIX:-un-prefixed }<sha> images, not '$TAG'"
+  IMAGE=$IMAGE_REPO:$TAG
+}
+
+# Keep this repository's KEEP_IMAGES newest images (and any a container still uses); remove the
+# rest. Nothing on the box pulls, so nothing else ever cleans these up. `docker rmi` without -f
+# refuses an image any container uses, stopped or not, so this cannot break a rollback.
+prune_images() {
+  docker image ls "$IMAGE_REPO" --format '{{.CreatedAt}}\t{{.Repository}}:{{.Tag}}' \
+    | sort -r | tail -n +$((KEEP_IMAGES + 1)) | cut -f2 \
+    | while read -r old; do
+        [ "$old" = "$IMAGE" ] && continue
+        docker rmi "$old" >/dev/null 2>&1 && log "pruned $old"
+      done
+  docker image prune -f >/dev/null 2>&1 || true
 }
 
 cmd_arch() {
@@ -188,6 +211,7 @@ cmd_deploy() {
 
   $had_prev && docker rm "$prev" >/dev/null
   log "deployed $IMAGE as $SERVICE"
+  prune_images || true
 }
 
 case $VERB in
