@@ -36,6 +36,7 @@ jobs:
     needs: build
     uses: conduit-ucpi/deploy/.github/workflows/deploy.yml@<40-char sha>
     permissions: { contents: read, packages: read }
+    secrets: inherit
     with:
       environment: ${{ startsWith(github.ref, 'refs/tags/cherry') && 'cherry' || 'test' }}
       image: ${{ needs.build.outputs.image }}
@@ -51,7 +52,7 @@ jobs:
         OPTIONAL_KEY?
 ```
 
-Don't pass `secrets: inherit`. Environment secrets reach the deploy job because it runs in that environment, and repository secrets have no business in another repo's code. Lines starting with `#` are comments; a `#` anywhere else is part of the entry.
+`secrets: inherit` is required. Without it the deploy job sees none of the environment's secrets, even though it runs in that environment. It also passes the repo's own secrets, which is why the pin must be a full commit SHA. Lines starting with `#` are comments; a `#` anywhere else is part of the entry.
 
 Each environment needs:
 

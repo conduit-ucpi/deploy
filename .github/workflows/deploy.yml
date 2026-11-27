@@ -4,6 +4,7 @@
 #     needs: build
 #     uses: conduit-ucpi/deploy/.github/workflows/deploy.yml@<40-char sha>
 #     permissions: { contents: read, packages: read }
+#     secrets: inherit
 #     with:
 #       environment: test
 #       image: ghcr.io/conduit-ucpi/<repo>:<sha>
@@ -14,9 +15,10 @@
 #       env-secrets: |
 #         SOME_API_KEY
 #
-# Do NOT pass `secrets: inherit`. The environment's own secrets reach this job because it runs
-# in that environment; repository secrets (the old SSH_PRIVATE_KEY) are not needed and are not
-# handed to code in another repository.
+# `secrets: inherit` is REQUIRED. Without it this job sees none of the environment's secrets,
+# even though it runs in that environment (found on the first real run: secrets held only
+# github_token). It also passes the caller's repository secrets; that is acceptable only because
+# callers pin this workflow by SHA, so a secret reaches no code they have not reviewed.
 #
 # The environment must have:
 #   vars.VM_IP            the box
