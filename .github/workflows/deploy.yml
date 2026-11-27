@@ -35,6 +35,8 @@
 #                   default), so this is how a migrated workflow keeps exactly its old behaviour.
 #   # ...           a comment
 #
+# A value that spans several lines is accepted only if it is JSON, and is passed compacted.
+#
 # Every value travels through `env:` and stdin. None is ever pasted into shell text, written
 # to the runner's disk, or put on a command line on either machine.
 
@@ -131,7 +133,13 @@ jobs:
                 elif [ "$line" = "$name" ]; then fail "$kind.$name is not set in environment '$ENVIRONMENT'"
                 else fail "bad env-$kind entry '$line'"
                 fi
-                case $value in *$'\n'*|*$'\r'*) fail "$kind.$name contains a newline, which an env file cannot carry" ;; esac
+                case $value in *$'\n'*|*$'\r'*)
+                  # An env file is one line per variable. Pretty-printed JSON (webapp's
+                  # SUPPORTED_TOKENS) means the same on one line; anything else cannot be carried.
+                  value=$(printf '%s' "$value" | jq -ce . 2>/dev/null) \
+                    || fail "$kind.$name spans several lines and is not JSON, which an env file cannot carry"
+                  ;;
+                esac
                 printf '%s=%s\n' "$name" "$value"
               done <<< "$(if [ "$kind" = vars ]; then printf '%s' "$ENV_VARS"; else printf '%s' "$ENV_SECRETS"; fi)"
             done
