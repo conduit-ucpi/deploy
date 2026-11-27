@@ -30,6 +30,9 @@
 #   NAME            required: the deploy fails if the variable/secret is not set
 #   NAME?           optional: left out of the container when not set
 #   NAME=default    (env-vars only) the variable's value, or `default` when not set
+#   NAME=           the value, or an EMPTY value when not set: what `-e NAME=${{ x.NAME }}` used
+#                   to pass. An empty variable and a missing one differ (Spring takes "" over a
+#                   default), so this is how a migrated workflow keeps exactly its old behaviour.
 #   # ...           a comment
 #
 # Every value travels through `env:` and stdin. None is ever pasted into shell text, written
@@ -121,7 +124,7 @@ jobs:
                 name=${line%%[=?]*}
                 [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "bad env-$kind entry '$line'"
                 if value=$(lookup "$src" "$name"); then :
-                elif [[ $line == "$name="* ]] && [ "$kind" = vars ]; then value=${line#*=}
+                elif [ "$line" = "$name=" ] || { [[ $line == "$name="* ]] && [ "$kind" = vars ]; }; then value=${line#*=}
                 elif [ "$line" = "$name?" ]; then continue
                 elif [ "$line" = "$name" ]; then fail "$kind.$name is not set in environment '$ENVIRONMENT'"
                 else fail "bad env-$kind entry '$line'"

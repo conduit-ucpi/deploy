@@ -47,9 +47,12 @@ jobs:
         SOME_FLAG?
         # default when unset (also how to pass a literal):
         MODE=review
+        # empty when unset, exactly as `-e NAME=${{ vars.NAME }}` used to pass it:
+        COOKIE_DOMAIN=
       env-secrets: |
         SOME_API_KEY
         OPTIONAL_KEY?
+        MAYBE_EMPTY_KEY=
 ```
 
 `secrets: inherit` is required. Without it the deploy job sees none of the environment's secrets, even though it runs in that environment. It also passes the repo's own secrets, which is why the pin must be a full commit SHA. Lines starting with `#` are comments; a `#` anywhere else is part of the entry.
