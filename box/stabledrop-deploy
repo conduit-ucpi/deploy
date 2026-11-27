@@ -1,0 +1,199 @@
+#!/bin/bash
+# stabledrop-deploy — the ONLY thing a CI deploy key can run on this box.
+#
+# The key's authorized_keys line forces this script (through sudo), so whatever
+# command the client asks for arrives in SSH_ORIGINAL_COMMAND and is never given
+# to a shell. It is split into words and matched against four verbs:
+#
+#   arch                        print the box's architecture (amd64 | arm64)
+#   has-image <service> <sha>   exit 0 if that service's image for <sha> is here, 1 if not
+#   load      <service> <sha>   stdin: `docker save | gzip` of exactly that image
+#   deploy    <service> <sha>   stdin: the container's env file (NAME=value lines)
+#
+# What a service may be is decided HERE, not by the caller: each one is a
+# root-owned file in /etc/stabledrop-deploy/<lane>/<service>.conf naming its
+# image repository, network, memory and any extra `docker run` arguments. A
+# stolen key can therefore restart a known service on an image of the right
+# name, and nothing else: no shell, no host mounts, no other containers.
+#
+# The one argument is the lane (test, cherry, ...), fixed per key in
+# authorized_keys and sudoers, so a test key cannot reach the cherry services
+# even on a box that runs both.
+#
+# Secrets only ever travel on stdin. The env file is written 0600 by root to
+# tmpfs, handed to `docker run --env-file` (so no value is in any process's
+# argv) and shredded on every exit path.
+
+set -euo pipefail
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+CONF_ROOT=/etc/stabledrop-deploy
+WORK_DIR=/run/stabledrop-deploy                  # tmpfs: env files and locks
+INCOMING_DIR=/var/lib/stabledrop-deploy/incoming # image tarballs: large, not secret
+MAX_ENV_BYTES=65536
+MAX_IMAGE_BYTES=$((6 * 1024 * 1024 * 1024))
+
+log() { logger -t stabledrop-deploy -- "${LANE:-?} ${*}" 2>/dev/null || true; echo "$*" >&2; }
+die() { log "refused: $*"; exit 2; }
+
+[ "$(id -u)" = 0 ] || die "must run as root (through sudo)"
+
+LANE=${1:-}
+[[ $LANE =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || die "bad lane"
+CONF_DIR=$CONF_ROOT/$LANE
+[ -d "$CONF_DIR" ] || die "unknown lane $LANE"
+
+# Word-split only: no globbing, no expansion, no shell.
+set -f
+read -r -a ARGS <<< "${SSH_ORIGINAL_COMMAND:-}"
+set +f
+VERB=${ARGS[0]:-}
+log "request from ${SSH_CLIENT%% *}: ${ARGS[*]:-<none>}"
+
+# Sets SERVICE, SHA, IMAGE and the service's conf variables.
+load_service() {
+  [ "${#ARGS[@]}" -eq 3 ] || die "usage: $VERB <service> <sha>"
+  SERVICE=${ARGS[1]}
+  SHA=${ARGS[2]}
+  [[ $SERVICE =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "bad service name"
+  [[ $SHA =~ ^[0-9a-f]{7,40}$ ]] || die "bad sha"
+
+  local conf=$CONF_DIR/$SERVICE.conf
+  [ -f "$conf" ] || die "no service $SERVICE in lane $LANE"
+  # Only a file nobody but root can change may decide how a container runs.
+  [ "$(stat -c '%u' "$conf")" = 0 ] || die "$conf is not owned by root"
+  [ $(( 0$(stat -c '%a' "$conf") & 022 )) -eq 0 ] || die "$conf is group/world writable"
+
+  IMAGE_REPO='' NETWORK='' MEMORY='' HEALTH_TIMEOUT=240 RUN_ARGS=()
+  # shellcheck disable=SC1090
+  . "$conf"
+  [ -n "$IMAGE_REPO" ] && [ -n "$NETWORK" ] && [ -n "$MEMORY" ] \
+    || die "$conf must set IMAGE_REPO, NETWORK and MEMORY"
+  IMAGE=$IMAGE_REPO:$SHA
+}
+
+cmd_arch() {
+  [ "${#ARGS[@]}" -eq 1 ] || die "usage: arch"
+  dpkg --print-architecture 2>/dev/null || uname -m
+}
+
+cmd_has_image() {
+  load_service
+  docker image inspect "$IMAGE" >/dev/null 2>&1
+}
+
+cmd_load() {
+  load_service
+  install -d -m 700 "$INCOMING_DIR"
+  local tmp
+  tmp=$(mktemp -d "$INCOMING_DIR/load.XXXXXX")
+  # shellcheck disable=SC2064
+  trap "rm -rf '$tmp'" EXIT
+
+  # Read at most MAX_IMAGE_BYTES of decompressed tar, so a caller cannot fill the disk.
+  set +o pipefail
+  gunzip -c | head -c $((MAX_IMAGE_BYTES + 1)) > "$tmp/image.tar"
+  local gz=${PIPESTATUS[0]}
+  set -o pipefail
+  [ "$(stat -c '%s' "$tmp/image.tar")" -le "$MAX_IMAGE_BYTES" ] || die "image larger than $MAX_IMAGE_BYTES bytes"
+  [ "$gz" = 0 ] || die "image stream is not valid gzip"
+
+  # `docker load` applies whatever names the tarball carries. Read them first and refuse a
+  # tarball that names anything but this service's image: otherwise the key could quietly
+  # retag caddy, mongo or another service to an image of its choosing. Docker-format
+  # names are in manifest.json; OCI names (containerd image store) in index.json.
+  local names
+  names=$(
+    { tar -xOf "$tmp/image.tar" manifest.json 2>/dev/null | jq -r '.[]?.RepoTags[]?' || true
+      tar -xOf "$tmp/image.tar" index.json 2>/dev/null \
+        | jq -r '.manifests[]?.annotations["io.containerd.image.name"] // empty' || true
+    } | sort -u
+  )
+  [ "$names" = "$IMAGE" ] || die "tarball names [$(echo "$names" | tr '\n' ' ')], expected exactly $IMAGE"
+
+  docker load -q -i "$tmp/image.tar" >/dev/null
+  docker image inspect "$IMAGE" >/dev/null 2>&1 || die "load finished but $IMAGE is not present"
+  log "loaded $IMAGE"
+}
+
+# 0 once the container is healthy (or, with no HEALTHCHECK, has stayed up 20s without restarting).
+wait_healthy() {
+  local deadline=$((SECONDS + HEALTH_TIMEOUT)) started=$SECONDS state
+  while :; do
+    state=$(docker inspect -f '{{.State.Status}} {{.RestartCount}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$SERVICE" 2>/dev/null || echo gone)
+    case $state in
+      'running 0 healthy') return 0 ;;
+      'running 0 none') [ $((SECONDS - started)) -ge 20 ] && return 0 ;;
+      'running 0 starting') ;;
+      *) log "$SERVICE is '$state'"; return 1 ;;
+    esac
+    [ "$SECONDS" -lt "$deadline" ] || { log "$SERVICE not healthy after ${HEALTH_TIMEOUT}s ($state)"; return 1; }
+    sleep 3
+  done
+}
+
+cmd_deploy() {
+  load_service
+  docker image inspect "$IMAGE" >/dev/null 2>&1 || die "$IMAGE is not on the box; load it first"
+
+  install -d -m 700 "$WORK_DIR"
+  exec 9> "$WORK_DIR/$LANE.$SERVICE.lock"
+  flock -w 600 9 || die "another deploy of $SERVICE is still running"
+
+  local envf=$WORK_DIR/$LANE.$SERVICE.env
+  # shellcheck disable=SC2064
+  trap "shred -u '$envf' 2>/dev/null || rm -f '$envf'" EXIT
+  head -c $((MAX_ENV_BYTES + 1)) > "$envf"
+  [ "$(stat -c '%s' "$envf")" -le "$MAX_ENV_BYTES" ] || die "env file larger than $MAX_ENV_BYTES bytes"
+  # Every line must be NAME=value. Anything else would be docker's to interpret.
+  if grep -qvE '^[A-Za-z_][A-Za-z0-9_]*=' "$envf"; then die "env file has a line that is not NAME=value"; fi
+
+  # The running container is stopped and kept, not removed, so a new one that fails its
+  # health check can be swapped straight back with the configuration it already had.
+  local prev=$SERVICE-previous had_prev=false
+  docker rm -f "$prev" >/dev/null 2>&1 || true
+  if docker container inspect "$SERVICE" >/dev/null 2>&1; then
+    docker stop "$SERVICE" >/dev/null
+    docker rename "$SERVICE" "$prev"
+    had_prev=true
+  fi
+
+  rollback() {
+    docker rm -f "$SERVICE" >/dev/null 2>&1 || true
+    if $had_prev; then
+      docker rename "$prev" "$SERVICE" && docker start "$SERVICE" >/dev/null \
+        && log "rolled back: $SERVICE is running its previous container"
+    fi
+    log "deploy of $IMAGE FAILED"
+    exit 1
+  }
+
+  docker run -d \
+    --name "$SERVICE" \
+    --network "$NETWORK" \
+    --restart unless-stopped \
+    --memory "$MEMORY" \
+    --env-file "$envf" \
+    --label "me.stabledrop.deploy.sha=$SHA" \
+    --label "me.stabledrop.deploy.lane=$LANE" \
+    "${RUN_ARGS[@]}" \
+    "$IMAGE" >/dev/null || rollback
+
+  # docker has read the env file into the container's config; it is not needed on disk.
+  shred -u "$envf" 2>/dev/null || rm -f "$envf"
+
+  wait_healthy || rollback
+
+  $had_prev && docker rm "$prev" >/dev/null
+  log "deployed $IMAGE as $SERVICE"
+}
+
+case $VERB in
+  arch) cmd_arch ;;
+  has-image) cmd_has_image ;;
+  load) cmd_load ;;
+  deploy) cmd_deploy ;;
+  *) die "unknown command '${VERB}'" ;;
+esac

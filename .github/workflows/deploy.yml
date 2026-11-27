@@ -1,0 +1,187 @@
+# The standard deploy for every Stabledrop service. Callers pin it by full commit SHA:
+#
+#   deploy:
+#     needs: build
+#     uses: conduit-ucpi/deploy/.github/workflows/deploy.yml@<40-char sha>
+#     permissions: { contents: read, packages: read }
+#     with:
+#       environment: test
+#       image: ghcr.io/conduit-ucpi/<repo>:<sha>
+#       env-vars: |
+#         LOG_LEVEL
+#         OPTIONAL_THING?
+#         MODE=review
+#       env-secrets: |
+#         SOME_API_KEY
+#
+# Do NOT pass `secrets: inherit`. The environment's own secrets reach this job because it runs
+# in that environment; repository secrets (the old SSH_PRIVATE_KEY) are not needed and are not
+# handed to code in another repository.
+#
+# The environment must have:
+#   vars.VM_IP            the box
+#   vars.SERVICE_NAME     the container, and the name of its conf on the box
+#   vars.DEPLOY_HOST_KEY  the box's host key, "ssh-ed25519 AAAA..." (no ssh-keyscan: pinned)
+#   secrets.DEPLOY_SSH_KEY  the lane's key; the box only lets it run stabledrop-deploy
+#
+# env-vars / env-secrets, one name per line, become the container's environment:
+#   NAME            required: the deploy fails if the variable/secret is not set
+#   NAME?           optional: left out of the container when not set
+#   NAME=default    (env-vars only) the variable's value, or `default` when not set
+#   # ...           a comment
+#
+# Every value travels through `env:` and stdin. None is ever pasted into shell text, written
+# to the runner's disk, or put on a command line on either machine.
+
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub environment to deploy with (test, cherry, ...)
+        required: true
+        type: string
+      image:
+        description: Image to deploy, ghcr.io/conduit-ucpi/<repo>:<commit sha>
+        required: true
+        type: string
+      env-vars:
+        description: Container environment taken from the environment's variables
+        required: false
+        type: string
+        default: ''
+      env-secrets:
+        description: Container environment taken from the environment's secrets
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    concurrency:
+      group: deploy-${{ inputs.environment }}-${{ github.repository }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Ship the image and start it
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          IMAGE: ${{ inputs.image }}
+          ENV_VARS: ${{ inputs.env-vars }}
+          ENV_SECRETS: ${{ inputs.env-secrets }}
+          VM_IP: ${{ vars.VM_IP }}
+          SERVICE: ${{ vars.SERVICE_NAME }}
+          DEPLOY_HOST_KEY: ${{ vars.DEPLOY_HOST_KEY }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          ALL_VARS: ${{ toJSON(vars) }}
+          ALL_SECRETS: ${{ toJSON(secrets) }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          fail() { echo "::error::$*" >&2; exit 1; }
+
+          missing=''
+          [ -n "$VM_IP" ]           || missing="$missing vars.VM_IP"
+          [ -n "$SERVICE" ]         || missing="$missing vars.SERVICE_NAME"
+          [ -n "$DEPLOY_HOST_KEY" ] || missing="$missing vars.DEPLOY_HOST_KEY"
+          [ -n "$DEPLOY_SSH_KEY" ]  || missing="$missing secrets.DEPLOY_SSH_KEY"
+          [ -z "$missing" ] || fail "environment '$ENVIRONMENT' is missing:$missing"
+
+          [[ $IMAGE =~ ^ghcr\.io/conduit-ucpi/[a-z0-9._-]+:([0-9a-f]{7,40})$ ]] \
+            || fail "image must be ghcr.io/conduit-ucpi/<repo>:<commit sha>, got '$IMAGE'"
+          SHA=${BASH_REMATCH[1]}
+
+          # --- The container's env file, built in memory -------------------------------------
+          # Values are read out of the JSON contexts by jq from the environment (env.X), so no
+          # value is ever an argument or shell text. Built before connecting, so a missing
+          # variable fails the deploy without touching the box.
+          lookup() { # <ALL_VARS|ALL_SECRETS> <name> -> value; exit 1 if not set
+            jq -nre --arg n "$2" "env.$1 | fromjson | .[\$n] // empty | select(. != \"\")"
+          }
+          build_env() {
+            local kind src line name value
+            for kind in vars secrets; do
+              if [ "$kind" = vars ]; then src=ALL_VARS; else src=ALL_SECRETS; fi
+              while IFS= read -r line; do
+                line=${line#"${line%%[![:space:]]*}"}; line=${line%"${line##*[![:space:]]}"}
+                [ -n "$line" ] || continue
+                [ "${line#\#}" = "$line" ] || continue   # whole-line comment
+                name=${line%%[=?]*}
+                [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "bad env-$kind entry '$line'"
+                if value=$(lookup "$src" "$name"); then :
+                elif [[ $line == "$name="* ]] && [ "$kind" = vars ]; then value=${line#*=}
+                elif [ "$line" = "$name?" ]; then continue
+                elif [ "$line" = "$name" ]; then fail "$kind.$name is not set in environment '$ENVIRONMENT'"
+                else fail "bad env-$kind entry '$line'"
+                fi
+                case $value in *$'\n'*|*$'\r'*) fail "$kind.$name contains a newline, which an env file cannot carry" ;; esac
+                printf '%s=%s\n' "$name" "$value"
+              done <<< "$(if [ "$kind" = vars ]; then printf '%s' "$ENV_VARS"; else printf '%s' "$ENV_SECRETS"; fi)"
+            done
+          }
+          ENV_FILE=$(build_env)   # in memory only; masked values stay masked
+          echo "Container environment: $(printf '%s\n' "$ENV_FILE" | cut -d= -f1 | tr '\n' ' ')"
+
+          # --- SSH: key in an agent, host key pinned ----------------------------------------
+          # The key is never written to disk, and the host is checked against a key we hold
+          # rather than whatever answers on that address.
+          eval "$(ssh-agent -s)" > /dev/null
+          trap 'ssh-agent -k >/dev/null 2>&1 || true; docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" | ssh-add - 2>/dev/null || fail "could not load DEPLOY_SSH_KEY"
+          unset DEPLOY_SSH_KEY ALL_SECRETS
+          KNOWN_HOSTS=$RUNNER_TEMP/known_hosts
+          printf '%s %s\n' "$VM_IP" "$DEPLOY_HOST_KEY" > "$KNOWN_HOSTS"
+
+          # Whatever we send, the box runs only stabledrop-deploy; the words are its arguments.
+          box() {
+            ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KNOWN_HOSTS" \
+                -o ServerAliveInterval=15 -o ConnectTimeout=20 -l deploy "$VM_IP" "$*"
+          }
+
+          retry() { # <attempts> <cmd...>
+            local attempts=$1 n=1; shift
+            until "$@"; do
+              [ "$n" -lt "$attempts" ] || { echo "FAILED after $n attempts: $*" >&2; return 1; }
+              echo "Attempt $n failed; retrying in $((n * 10))s: $*" >&2
+              sleep $((n * 10)); n=$((n + 1))
+            done
+          }
+
+          # --- Ship the image down SSH --------------------------------------------------------
+          # The production box's egress to ghcr.io is intermittently refused by GitHub's edge,
+          # so the box never pulls: the runner fetches the one platform the box runs and
+          # streams it over the connection that works.
+          # Commands that take no input get /dev/null, or ssh would swallow this step's stdin.
+          case "$(retry 3 box arch </dev/null)" in
+            amd64|x86_64)  PLATFORM=linux/amd64 ;;
+            arm64|aarch64) PLATFORM=linux/arm64 ;;
+            '') fail "could not reach the box as deploy@$VM_IP: check vars.VM_IP, vars.DEPLOY_HOST_KEY and secrets.DEPLOY_SSH_KEY" ;;
+            *) fail "unsupported box architecture" ;;
+          esac
+
+          set +e; box has-image "$SERVICE" "$SHA" </dev/null; HAS=$?; set -e
+          case $HAS in
+            0) echo "Box already has $IMAGE; skipping transfer." ;;
+            1)
+              printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
+              retry 5 docker pull -q --platform "$PLATFORM" "$IMAGE"
+              ship() { docker save --platform "$PLATFORM" "$IMAGE" | gzip -1 | box load "$SERVICE" "$SHA"; }
+              retry 3 ship
+              ;;
+            *) fail "box refused has-image for $SERVICE (exit $HAS); is $SERVICE.conf installed for this lane?" ;;
+          esac
+
+          # --- Start it ------------------------------------------------------------------------
+          # The box stops the old container but keeps it, starts the new one from the env file
+          # on stdin, waits for it to be healthy, and puts the old one back if it is not.
+          if [ -n "$ENV_FILE" ]; then printf '%s\n' "$ENV_FILE"; fi | box deploy "$SERVICE" "$SHA"

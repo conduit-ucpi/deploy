@@ -1,0 +1,22 @@
+# Lints this repo. Has no secrets and needs none; fork pull requests run without them.
+name: Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: shellcheck the box scripts
+        run: shellcheck -s bash box/stabledrop-deploy box/install.sh
+      - name: bash syntax of the lane confs
+        run: for f in box/lanes/*/*.conf; do bash -n "$f"; done
