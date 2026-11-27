@@ -2,7 +2,8 @@
 # Install or update stabledrop-deploy for one lane on this box. Run as root from a
 # checkout of this repo; safe to run again (it replaces, never appends twice).
 #
-#   sudo box/install.sh <lane> <public-key-file>
+#   sudo box/install.sh <lane> <public-key-file>   first install, or to rotate the lane's key
+#   sudo box/install.sh <lane>                     refresh the script and confs, keep the key
 #
 # e.g. sudo box/install.sh test /tmp/deploy_test.pub
 #
@@ -12,16 +13,21 @@
 set -euo pipefail
 umask 022
 
-LANE=${1:?usage: install.sh <lane> <public-key-file>}
-PUBKEY_FILE=${2:?usage: install.sh <lane> <public-key-file>}
+LANE=${1:?usage: install.sh <lane> [public-key-file]}
+PUBKEY_FILE=${2:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
 [[ $LANE =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || { echo "bad lane" >&2; exit 1; }
 [ -d "$HERE/lanes/$LANE" ] || { echo "no lanes/$LANE in this checkout" >&2; exit 1; }
-PUBKEY=$(head -n1 "$PUBKEY_FILE")
-[[ $PUBKEY =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+ ]] || { echo "expected an ssh-ed25519 public key" >&2; exit 1; }
-PUBKEY=$(awk '{print $1" "$2}' <<< "$PUBKEY")
+ak=/home/deploy/.ssh/authorized_keys
+if [ -n "$PUBKEY_FILE" ]; then
+  PUBKEY=$(head -n1 "$PUBKEY_FILE")
+  [[ $PUBKEY =~ ^ssh-ed25519\ [A-Za-z0-9+/=]+ ]] || { echo "expected an ssh-ed25519 public key" >&2; exit 1; }
+  PUBKEY=$(awk '{print $1" "$2}' <<< "$PUBKEY")
+elif ! grep -q " stabledrop-deploy-$LANE\$" "$ak" 2>/dev/null; then
+  echo "lane '$LANE' has no key on this box yet: pass its public key file" >&2; exit 1
+fi
 
 command -v jq >/dev/null || apt-get install -y jq
 command -v flock >/dev/null || apt-get install -y util-linux
@@ -57,14 +63,16 @@ rm -f "$sudoers"
 
 # authorized_keys is root-owned so the deploy user cannot rewrite its own restrictions.
 # One line per lane, tagged with the lane so a re-run replaces it (this is the rotation path).
-ak_dir=/home/deploy/.ssh
-ak=$ak_dir/authorized_keys
-install -d -o root -g deploy -m 0750 "$ak_dir"
-touch "$ak"
-grep -v " stabledrop-deploy-$LANE\$" "$ak" > "$ak.new" || true
-echo "restrict,command=\"/usr/bin/sudo -n /usr/local/sbin/stabledrop-deploy $LANE\" $PUBKEY stabledrop-deploy-$LANE" >> "$ak.new"
-install -o root -g deploy -m 0640 "$ak.new" "$ak"
-rm -f "$ak.new"
+if [ -n "$PUBKEY_FILE" ]; then
+  install -d -o root -g deploy -m 0750 "$(dirname "$ak")"
+  touch "$ak"
+  grep -v " stabledrop-deploy-$LANE\$" "$ak" > "$ak.new" || true
+  echo "restrict,command=\"/usr/bin/sudo -n /usr/local/sbin/stabledrop-deploy $LANE\" $PUBKEY stabledrop-deploy-$LANE" >> "$ak.new"
+  install -o root -g deploy -m 0640 "$ak.new" "$ak"
+  rm -f "$ak.new"
+else
+  echo "Kept lane '$LANE''s existing key."
+fi
 
 if grep -qiE '^\s*AllowUsers' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null \
    && ! grep -qiE '^\s*AllowUsers.*\bdeploy\b' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null; then

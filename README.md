@@ -80,7 +80,7 @@ sudo box/install.sh test /path/to/deploy_test.pub
 
 This installs the script, writes `/etc/stabledrop-deploy/test/*.conf` from `box/lanes/test/`, and creates the `deploy` user without docker group membership. It also writes a sudoers rule that allows exactly `stabledrop-deploy <lane>`, and an `authorized_keys` line owned by root. Last, it prints the box's host key: set that as `DEPLOY_HOST_KEY`, then shred the private key file.
 
-It is idempotent. Re-run it after changing a `.conf`, or with a new public key to rotate. It needs `jq`, which it installs if missing. If sshd has an `AllowUsers` list, add `deploy` to it, as the script warns.
+It is idempotent. After changing a `.conf`, re-run it with just the lane (`sudo box/install.sh test`): the lane's key is kept. Pass a new public key to rotate. It needs `jq`, which it installs if missing. If sshd has an `AllowUsers` list, add `deploy` to it, as the script warns.
 
 `install.sh` does **not** touch `gituser`. Once every service in a lane deploys through this:
 
