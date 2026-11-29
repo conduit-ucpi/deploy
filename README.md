@@ -75,6 +75,8 @@ ssh-keygen -t ed25519 -N '' -C stabledrop-deploy-test -f deploy_test
 gh secret set DEPLOY_SSH_KEY --env test --repo conduit-ucpi/<repo> < deploy_test   # repeat per repo in the lane
 ```
 
+Lanes are box-side names. `test` and `cherry` are installed on the main box; `box2` (84.32.22.93) is installed only on the second box, with the cherry key, so there that key can run only what is in `box/lanes/box2/`.
+
 On the box, as root, from a checkout of this repo at the commit you're installing:
 
 ```sh
