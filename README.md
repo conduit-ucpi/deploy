@@ -55,7 +55,9 @@ jobs:
         MAYBE_EMPTY_KEY=
 ```
 
-`secrets: inherit` is required. Without it the deploy job sees none of the environment's secrets, even though it runs in that environment. It also passes the repo's own secrets, which is why the pin must be a full commit SHA. Lines starting with `#` are comments; a `#` anywhere else is part of the entry.
+`secrets: inherit` is required. Without it the deploy job sees none of the environment's secrets, even though it runs in that environment. It also passes the repo's own secrets, which is why the pin must be a full commit SHA.
+
+A repo in **another GitHub account** (charliepank/gas-payer-service, charliepank/caddyNoGasCost) gets no secrets from `secrets: inherit` at all, environment or repository. Those repos keep the lane key as a **repository** secret `DEPLOY_SSH_KEY` and pass it explicitly with `secrets: { DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }} }`. They need no other secrets. A repository secret is not bound to tags the way an environment secret is, which is acceptable only because nobody but the owner can push to those repos. Lines starting with `#` are comments; a `#` anywhere else is part of the entry.
 
 Each environment needs:
 

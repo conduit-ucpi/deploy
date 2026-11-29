@@ -15,7 +15,9 @@
 #       env-secrets: |
 #         SOME_API_KEY
 #
-# `secrets: inherit` is REQUIRED. Without it this job sees none of the environment's secrets,
+# Callers in another GitHub account cannot inherit secrets at all: see `secrets:` below.
+#
+# `secrets: inherit` is REQUIRED (same-account callers). Without it this job sees none of the environment's secrets,
 # even though it runs in that environment (found on the first real run: secrets held only
 # github_token). It also passes the caller's repository secrets; that is acceptable only because
 # callers pin this workflow by SHA, so a secret reaches no code they have not reviewed.
@@ -63,6 +65,13 @@ on:
         required: false
         type: string
         default: ''
+    secrets:
+      # Only for callers in another GitHub account (charliepank/*). `secrets: inherit` passes
+      # nothing across accounts, so those repos keep the lane key as a REPOSITORY secret and pass
+      # it explicitly: `secrets: { DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }} }`.
+      # conduit-ucpi callers use `secrets: inherit` and the environment's own secret, as before.
+      DEPLOY_SSH_KEY:
+        required: false
 
 permissions: {}
 
