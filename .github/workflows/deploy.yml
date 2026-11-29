@@ -50,7 +50,7 @@ on:
         required: true
         type: string
       image:
-        description: Image to deploy, ghcr.io/conduit-ucpi/<repo>:[<env>-]<commit sha>
+        description: Image to deploy, ghcr.io/<conduit-ucpi|charliepank>/<repo>[/<name>]:[<prefix>-]<commit sha>
         required: true
         type: string
       env-vars:
@@ -106,8 +106,10 @@ jobs:
 
           # <commit sha>, or <environment>-<commit sha> for images built per environment (webapp).
           # The box checks the prefix against its .conf: each lane runs only its own builds.
-          [[ $IMAGE =~ ^ghcr\.io/conduit-ucpi/[a-z0-9._-]+:([a-z0-9]+-)?([0-9a-f]{7,40})$ ]] \
-            || fail "image must be ghcr.io/conduit-ucpi/<repo>:[<env>-]<commit sha>, got '$IMAGE'"
+          # Our two GitHub owners. Which image a service may run is still the box's call: its
+          # conf's IMAGE_REPO, checked against the names inside the tarball before it is loaded.
+          [[ $IMAGE =~ ^ghcr\.io/(conduit-ucpi|charliepank)/[a-z0-9._-]+(/[a-z0-9._-]+)?:([a-z0-9]+-)?([0-9a-f]{7,40})$ ]] \
+            || fail "image must be ghcr.io/<conduit-ucpi|charliepank>/<repo>[/<name>]:[<prefix>-]<commit sha>, got '$IMAGE'"
           TAG=${IMAGE##*:}
 
           # --- The container's env file, built in memory -------------------------------------
