@@ -104,16 +104,19 @@ Every request is logged to syslog with tag `stabledrop-deploy`, including the cl
 
    ```sh
    IMAGE_REPO=ghcr.io/conduit-ucpi/<repo>
-   NETWORK=webnet
+   NETWORK=webnet                # the lane's own docker network: webnet (cherry), testnet (test)
    MEMORY=512m
    # optional:
    # TAG_PREFIX=test-              # images built per environment (webapp): only test-<sha> runs here
    # KEEP_IMAGES=3                 # newest images of IMAGE_REPO kept on the box; older ones are removed
    # HEALTH_TIMEOUT=240            # seconds to become healthy (or, with no HEALTHCHECK, stay up 20s)
    # RUN_ARGS=(-p 80:80 -v caddy_data:/data)
+   # EXTRA_NETWORKS=(testnet)      # more networks to join before starting. Only caddy, which serves both lanes
    ```
 
-2. Re-run `install.sh` for that lane on the box.
+   Test and production containers are on separate networks and cannot reach each other. A service's URLs for the others must therefore name containers of its own lane.
+
+2. Re-run `install.sh` for that lane on the box. It creates any docker network the lane's confs name that the box does not have.
 3. Move the repo's workflow to the `deploy:` job above, and set `DEPLOY_HOST_KEY` and `DEPLOY_SSH_KEY` on its environments.
 
 ## Changing this repo

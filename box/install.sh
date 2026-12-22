@@ -43,6 +43,21 @@ rm -rf "/etc/stabledrop-deploy/$LANE"
 mv "/etc/stabledrop-deploy/$LANE.new" "/etc/stabledrop-deploy/$LANE"
 install -d -o root -g root -m 0700 /var/lib/stabledrop-deploy /var/lib/stabledrop-deploy/incoming
 
+# The docker networks this lane's confs name (NETWORK and EXTRA_NETWORKS), created if missing.
+# Each lane has its own (test: testnet, cherry: webnet) so the two cannot reach each other; an
+# existing network is never changed. Docker's built-in networks are not ours to create.
+for conf in "/etc/stabledrop-deploy/$LANE/"*.conf; do
+  # A subshell, so one conf's settings never leak into the next or into this script.
+  # shellcheck disable=SC1090
+  (NETWORK='' EXTRA_NETWORKS=(); . "$conf"; printf '%s\n' "$NETWORK" "${EXTRA_NETWORKS[@]}")
+done | sort -u | while read -r net; do
+  case $net in ''|bridge|host|none) continue ;; esac
+  if ! docker network inspect "$net" >/dev/null 2>&1; then
+    docker network create "$net" >/dev/null
+    echo "Created docker network '$net'."
+  fi
+done
+
 # A user that can do nothing but this: locked password, not in the docker group.
 if ! id deploy >/dev/null 2>&1; then
   useradd --system --create-home --shell /bin/sh deploy

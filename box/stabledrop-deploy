@@ -14,7 +14,7 @@
 #
 # What a service may be is decided HERE, not by the caller: each one is a
 # root-owned file in /etc/stabledrop-deploy/<lane>/<service>.conf naming its
-# image repository, network, memory and any extra `docker run` arguments. A
+# image repository, network(s), memory and any extra `docker run` arguments. A
 # stolen key can therefore restart a known service on an image of the right
 # name, and nothing else: no shell, no host mounts, no other containers.
 #
@@ -70,12 +70,20 @@ load_service() {
   [ $(( 0$(stat -c '%a' "$conf") & 022 )) -eq 0 ] || die "$conf is group/world writable"
 
   IMAGE_REPO='' TAG_PREFIX='' NETWORK='' MEMORY='' HEALTH_TIMEOUT=240 KEEP_IMAGES=3 RUN_ARGS=()
+  EXTRA_NETWORKS=()
   # shellcheck disable=SC1090
   . "$conf"
   [ -n "$IMAGE_REPO" ] && [ -n "$NETWORK" ] && [ -n "$MEMORY" ] \
     || die "$conf must set IMAGE_REPO, NETWORK and MEMORY"
   [[ $TAG_PREFIX =~ ^([a-z0-9]+-)?$ ]] || die "$conf: TAG_PREFIX must be empty or like 'test-'"
   [[ $KEEP_IMAGES =~ ^[1-9][0-9]?$ ]] || die "$conf: KEEP_IMAGES must be 1-99"
+  # EXTRA_NETWORKS is for the rare container that must sit on more than one docker network
+  # (caddy: production's webnet and the test lane's testnet). Each lane otherwise has its own
+  # network, so that test and production containers cannot reach each other.
+  local net
+  for net in "$NETWORK" "${EXTRA_NETWORKS[@]}"; do
+    [[ $net =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$ ]] || die "$conf: bad network name '$net'"
+  done
   # TAG_PREFIX is for images built per environment (webapp: test-<sha>, cherry-<sha>). The tag
   # must carry exactly this lane's prefix, so a key for one lane cannot start another
   # environment's build, and a caller sending the wrong build is told so rather than the box
@@ -160,6 +168,13 @@ wait_healthy() {
 cmd_deploy() {
   load_service
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "$IMAGE is not on the box; load it first"
+  # Checked BEFORE the running container is touched: a conf naming a network this box does
+  # not have would otherwise stop the service only to fail and roll back.
+  local net
+  for net in "$NETWORK" "${EXTRA_NETWORKS[@]}"; do
+    docker network inspect "$net" >/dev/null 2>&1 \
+      || die "docker network '$net' does not exist on this box (install.sh creates a lane's networks)"
+  done
 
   install -d -m 700 "$WORK_DIR"
   exec 9> "$WORK_DIR/$LANE.$SERVICE.lock"
@@ -193,7 +208,9 @@ cmd_deploy() {
     exit 1
   }
 
-  docker run -d \
+  # Created, joined to any extra networks, then started, so the container is on all of its
+  # networks from its first moment (`docker run` takes one network on older Docker).
+  docker create \
     --name "$SERVICE" \
     --network "$NETWORK" \
     --restart unless-stopped \
@@ -203,6 +220,10 @@ cmd_deploy() {
     --label "me.stabledrop.deploy.lane=$LANE" \
     "${RUN_ARGS[@]}" \
     "$IMAGE" >/dev/null || rollback
+  for net in "${EXTRA_NETWORKS[@]}"; do
+    docker network connect "$net" "$SERVICE" || rollback
+  done
+  docker start "$SERVICE" >/dev/null || rollback
 
   # docker has read the env file into the container's config; it is not needed on disk.
   shred -u "$envf" 2>/dev/null || rm -f "$envf"
