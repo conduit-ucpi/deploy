@@ -73,8 +73,9 @@ load_service() {
   EXTRA_NETWORKS=()
   # shellcheck disable=SC1090
   . "$conf"
-  [ -n "$IMAGE_REPO" ] && [ -n "$NETWORK" ] && [ -n "$MEMORY" ] \
-    || die "$conf must set IMAGE_REPO, NETWORK and MEMORY"
+  if [ -z "$IMAGE_REPO" ] || [ -z "$NETWORK" ] || [ -z "$MEMORY" ]; then
+    die "$conf must set IMAGE_REPO, NETWORK and MEMORY"
+  fi
   [[ $TAG_PREFIX =~ ^([a-z0-9]+-)?$ ]] || die "$conf: TAG_PREFIX must be empty or like 'test-'"
   [[ $KEEP_IMAGES =~ ^[1-9][0-9]?$ ]] || die "$conf: KEEP_IMAGES must be 1-99"
   # EXTRA_NETWORKS is for the rare container that must sit on more than one docker network
