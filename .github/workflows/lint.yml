@@ -16,7 +16,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      # ⚠️ PINNED, because the version is part of the result: 0.11.0 passes a line 0.9.0 fails
+      #    (SC2015), so "clean" on a developer's machine was red here. 0.9.0 is Ubuntu 24.04's own
+      #    package. Called by full path so a newer shellcheck the runner image ships elsewhere on
+      #    PATH is never the one that runs. To check locally: the same package in ubuntu:24.04.
+      - name: Install shellcheck 0.9.0, exactly
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --allow-downgrades shellcheck=0.9.0-1
+          /usr/bin/shellcheck --version | grep -qx 'version: 0.9.0'
       - name: shellcheck the box scripts
-        run: shellcheck -s bash box/stabledrop-deploy box/install.sh
+        run: /usr/bin/shellcheck -s bash box/stabledrop-deploy box/install.sh
       - name: bash syntax of the lane confs
         run: for f in box/lanes/*/*.conf; do bash -n "$f"; done
